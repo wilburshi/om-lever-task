@@ -111,10 +111,10 @@ struct App : public om::App {
   // Some of these variable can be changed accordingly for each session. - Weikang
 
   // file name
-  std::string lever1_animal{ "na" };
-  std::string lever2_animal{ "Selene" };
+  std::string lever1_animal{ "Koala" };
+  std::string lever2_animal{ "Vermelho" };
   
-  std::string experiment_date{ "20250430_SR" };
+  std::string experiment_date{ "test" };
 
   //std::string trialrecords_name = experiment_date + "_" + lever1_animal + "_" + lever2_animal + "_TrialRecord_1.json" ;
   //std::string bhvdata_name = experiment_date + "_" + lever1_animal + "_" + lever2_animal + "_bhv_data_1.json" ;
@@ -122,7 +122,11 @@ struct App : public om::App {
   //std::string leverread_name = experiment_date + "_" + lever1_animal + "_" + lever2_animal + "_lever_reading_1.json";
 
 
-  int tasktype{ 1 }; // indicate the task type and different cue color: 0 no reward; 1 - self; 2 - altruistic; 3 - cooperative; 4  - for training
+  int tasktype{ 3 }; // indicate the task type and different cue color: 0 no reward; 1 - self; 2 - altruistic; 3 - cooperative; 4  - for training
+
+  bool leverpulled[2]{ false, false };
+  float leverpulledtime[2]{ 0,0 };  //mostly for the cooperative condition (taskytype = 3)
+  float pulledtime_thres{3.0f }; // time difference that two animals has to pull the lever 
 
   // int tasktype{rand()%2}; // indicate the task type and different cue color: 0 no reward; 1 - self; 2 - altruistic; 3 - cooperative; 4  - for training 
   // int tasktype{ rand()%4}; // indicate the task type and different cue color: 0 no reward; 1 - self; 2 - altruistic; 3 - cooperative; 4  - for training 
@@ -167,9 +171,7 @@ struct App : public om::App {
   int behavior_event{}; // 0 - trial starts; 9 - trial ends; 1 - lever 1 is pulled; 2 - lever 2 is pulled; 3 - pump 1 delivery; 4 - pump 2 delivery; etc
 
 
-  bool leverpulled[2]{ false, false };
-  float leverpulledtime[2]{ 0,0 };  //mostly for the cooperative condition (taskytype = 3)
-  float pulledtime_thres{ 1.0f }; // time difference that two animals has to pull the lever 
+
 
   bool automated_pulls_enabled[2]{};
   om::lever::AutomatedPull automated_pulls[2]{};
