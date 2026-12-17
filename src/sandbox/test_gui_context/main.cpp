@@ -22,6 +22,8 @@
 
 #include <time.h>
 #include <thread>
+#include <chrono>
+#include <deque>
 #include <iostream>
 #include <fstream>
 #include <algorithm>
@@ -41,6 +43,7 @@ void setup(App& app);
 void shutdown(App& app);
 void do_update_automated_pull(App& app);
 void ensure_some_trial_records_are_stored(App& app);
+void finish_sr_mode(App& app);
 
 struct Config {
   static constexpr int ni_num_samples_per_channel = 1000;
@@ -61,6 +64,25 @@ struct BehaviorData {
   int trial_number;
   double time_points;
   int behavior_events;
+};
+
+// SR-only state. Logical trial boundaries and pending pump commands are
+// independent: a later trial can begin before the earlier reward is due.
+struct SRTrial {
+  TrialRecord record{};
+  om::TimePoint start_time{};
+  om::TimePoint last_first_pull_time{};
+  om::TimePoint end_time{};
+  om::TimePoint last_reward_time{};
+  bool rewarded[2]{false, false};
+  bool closed{};
+  int pending_rewards{};
+};
+
+struct SRPendingReward {
+  int trial_number;
+  int pump_index;
+  std::chrono::steady_clock::time_point due;
 };
 
 struct SessionInfo {
@@ -111,10 +133,10 @@ struct App : public om::App {
   // Some of these variable can be changed accordingly for each session. - Weikang
 
   // file name
-  std::string lever1_animal{ "Koala" };
-  std::string lever2_animal{ "Vermelho" };
-  
-  std::string experiment_date{ "test" };
+  std::string lever1_animal{ "Cubone" };
+  std::string lever2_animal{ "Ditto" };
+
+  std::string experiment_date{ "20261217" };
 
   //std::string trialrecords_name = experiment_date + "_" + lever1_animal + "_" + lever2_animal + "_TrialRecord_1.json" ;
   //std::string bhvdata_name = experiment_date + "_" + lever1_animal + "_" + lever2_animal + "_bhv_data_1.json" ;
@@ -126,14 +148,14 @@ struct App : public om::App {
 
   bool leverpulled[2]{ false, false };
   float leverpulledtime[2]{ 0,0 };  //mostly for the cooperative condition (taskytype = 3)
-  float pulledtime_thres{3.0f }; // time difference that two animals has to pull the lever 
+  float pulledtime_thres{ 1.5f }; // time difference that two animals has to pull the lever 
 
   // int tasktype{rand()%2}; // indicate the task type and different cue color: 0 no reward; 1 - self; 2 - altruistic; 3 - cooperative; 4  - for training 
   // int tasktype{ rand()%4}; // indicate the task type and different cue color: 0 no reward; 1 - self; 2 - altruistic; 3 - cooperative; 4  - for training 
 
   // lever force setting condition
-  bool allow_auto_lever_force_set{true}; // true, if use force as below; false, if manually select force level on the GUI. - WS
-  float normalforce{ 80.0f }; // 130
+  bool allow_auto_lever_force_set{ true }; // true, if use force as below; false, if manually select force level on the GUI. - WS
+  float normalforce{ 70.0f }; // 130
   float releaseforce{ 350.0f }; // 350
 
   bool allow_automated_juice_delivery{false};
@@ -219,6 +241,15 @@ struct App : public om::App {
   std::vector<SessionInfo> session_info;
   std::vector<LeverReadout> lever_readout; // under construction
   std::vector<double> manual_reward_times;
+
+  // Used exclusively when tasktype == 1. MC and the other conditions
+  // continue to use the original task_update state machine.
+  std::deque<SRTrial> sr_trials;
+  std::vector<SRPendingReward> sr_pending_rewards;
+  om::NewTrialState sr_stimulus{};
+  bool sr_stimulus_entry{true};
+  bool sr_mode_active{};
+  bool sr_reset_legacy_state{};
 
 };
 
@@ -442,6 +473,10 @@ void setup(App& app) {
 }
 
 void shutdown(App& app) {
+  // Do not dispense a reward after the experiment has been closed.
+  if (app.sr_mode_active) {
+    finish_sr_mode(app);
+  }
   ensure_some_trial_records_are_stored(app);
 
 #if 0
@@ -747,7 +782,284 @@ int get_automated_lever_enabled_index(const App& app) {
   return 0;
 }
 
+// -------------------------------------------------------------------------
+// Self-reward only (tasktype == 1).
+// All pump commands, trial records and event data stay on the main thread.
+// -------------------------------------------------------------------------
+
+SRTrial* sr_current_trial(App& app) {
+  if (app.sr_trials.empty() || app.sr_trials.back().closed) {
+    return nullptr;
+  }
+  return &app.sr_trials.back();
+}
+
+void sr_log_event(App& app, const SRTrial& trial, int event,
+                  const om::TimePoint& event_time) {
+  BehaviorData data{};
+  data.trial_number = trial.record.trial_number;
+  data.time_points = om::elapsed_time(trial.start_time, event_time);
+  data.behavior_events = event;
+  app.behavior_data.push_back(data);
+}
+
+void sr_start_trial(App& app, int i, const om::TimePoint& detected_time) {
+  SRTrial trial{};
+  trial.record.trial_number = ++app.trialnumber;
+  trial.record.first_pull_id = i + 1;
+  trial.record.task_type = 1;
+  trial.record.pulltime_thres = app.pulledtime_thres;
+  trial.record.automated_lever_enabled_index = get_automated_lever_enabled_index(app);
+  trial.record.trial_start_time_stamp = om::elapsed_time(app.session_start_time, detected_time);
+  trial.start_time = detected_time;
+  trial.last_first_pull_time = detected_time;
+  app.sr_trials.push_back(trial);
+  sr_log_event(app, app.sr_trials.back(), 0, detected_time);
+
+  // Keep the original session information fields and shared trial identifiers.
+  app.first_pull_id = i + 1;
+  app.trialstart_time = detected_time;
+  app.trial_start_time_forsave = trial.record.trial_start_time_stamp;
+  app.first_pull_time = detected_time;
+  app.leverpulled[0] = i == 0;
+  app.leverpulled[1] = i == 1;
+  app.getreward[0] = app.getreward[1] = false;
+  app.rewarded[0] = app.rewarded[1] = 0;
+
+  SessionInfo info{};
+  info.lever1_animal = app.lever1_animal;
+  info.lever2_animal = app.lever2_animal;
+  info.high_force = app.releaseforce;
+  info.init_force = app.normalforce;
+  info.experiment_date = app.experiment_date;
+  info.task_type = 1;
+  info.pulltime_thres = app.pulledtime_thres;
+  info.first_pull_time = app.trial_start_time_forsave;
+  app.session_info.push_back(info);
+}
+
+void sr_finalize_closed_trials(App& app) {
+  // Preserve trial-record order. The trial's end event is emitted only after
+  // every reward that belongs to it has either been commanded or cancelled.
+  while (!app.sr_trials.empty()) {
+    const auto& trial = app.sr_trials.front();
+    if (!trial.closed || trial.pending_rewards != 0) {
+      break;
+    }
+    auto end_time = trial.end_time;
+    if (trial.last_reward_time > end_time) {
+      end_time = trial.last_reward_time;
+    }
+    sr_log_event(app, trial, 9, end_time);
+    auto record = trial.record;
+    // As before, rewarded is the number of animals rewarded (0, 1 or 2),
+    // not the total number of pump commands.
+    record.rewarded = int(trial.rewarded[0]) + int(trial.rewarded[1]);
+    app.trial_records.push_back(record);
+    app.sr_trials.pop_front();
+  }
+}
+
+void sr_close_trial(App& app, const om::TimePoint& end_time) {
+  if (auto* trial = sr_current_trial(app)) {
+    trial->closed = true;
+    trial->end_time = end_time;
+    trial->record.pulltime_thres = app.pulledtime_thres;
+    trial->record.automated_lever_enabled_index = get_automated_lever_enabled_index(app);
+  }
+  app.leverpulled[0] = app.leverpulled[1] = false;
+  sr_finalize_closed_trials(app);
+}
+
+void sr_schedule_reward(App& app, SRTrial& trial, int i,
+                        std::chrono::steady_clock::time_point detected_time) {
+  const auto delay = std::chrono::milliseconds(app.juice_delay_time);
+  app.sr_pending_rewards.push_back({trial.record.trial_number, i, detected_time + delay});
+  ++trial.pending_rewards;
+}
+
+void sr_update_pending_rewards(App& app,
+                               std::chrono::steady_clock::time_point current_time) {
+  // The pump library already queues the command for its serial worker.
+  // No sleeping or new threads are needed here.
+  auto it = app.sr_pending_rewards.begin();
+  while (it != app.sr_pending_rewards.end()) {
+    if (current_time < it->due) {
+      ++it;
+      continue;
+    }
+    auto trial = std::find_if(app.sr_trials.begin(), app.sr_trials.end(),
+      [&](const SRTrial& t) { return t.record.trial_number == it->trial_number; });
+    assert(trial != app.sr_trials.end());
+    if (trial == app.sr_trials.end()) {
+      // Never dispense an orphaned reward.
+      it = app.sr_pending_rewards.erase(it);
+      continue;
+    }
+
+    const int i = it->pump_index;
+    om::pump::run_dispense_program(om::pump::ith_pump(i));
+    const auto reward_time = om::now();
+    sr_log_event(app, *trial, i + 3, reward_time);
+    trial->rewarded[i] = true;
+    trial->last_reward_time = reward_time;
+    --trial->pending_rewards;
+
+    if (trial->record.trial_number == app.trialnumber) {
+      app.getreward[i] = true;
+      app.rewarded[i] = 1;
+    }
+    it = app.sr_pending_rewards.erase(it);
+  }
+  sr_finalize_closed_trials(app);
+}
+
+void finish_sr_mode(App& app) {
+  // A mode change or program shutdown cancels rewards not yet commanded.
+  // No cancelled reward is counted or written as a pump event.
+  if (!app.sr_pending_rewards.empty()) {
+    std::cerr << "SR: cancelled " << app.sr_pending_rewards.size()
+              << " pending reward(s) on leaving SR or shutdown.\n";
+    app.sr_pending_rewards.clear();
+    for (auto& trial : app.sr_trials) {
+      trial.pending_rewards = 0;
+    }
+  }
+  sr_close_trial(app, om::now());
+  app.getreward[0] = app.getreward[1] = false;
+  app.rewarded[0] = app.rewarded[1] = 0;
+  app.sr_mode_active = false;
+  app.sr_reset_legacy_state = true;
+}
+
+void sr_log_lever_readout(App& app, const om::LeverState& lever_state,
+                          int i, bool pulled, const om::TimePoint& event_time) {
+  if (app.trialnumber == 0) {
+    return;
+  }
+  LeverReadout read{};
+  read.trial_number = app.trialnumber;
+  read.readout_timepoint = om::elapsed_time(app.trialstart_time, event_time);
+  read.strain_gauge_lever = lever_state.strain_gauge;
+  read.potentiometer_lever = lever_state.potentiometer_reading;
+  read.lever_id = i + 1;
+  read.pull_or_release = int(pulled);
+  app.lever_readout.push_back(read);
+}
+
+void task_update_sr(App& app, bool& start_session_sound) {
+  using namespace om;
+
+  if (!app.sr_mode_active) {
+    app.sr_mode_active = true;
+    app.sr_stimulus_entry = true;
+    if (app.trialnumber == 0 && start_session_sound) {
+      om::audio::play_buffer_both(app.start_trial_audio_buffer.value(), 0.5f);
+      app.session_start_time = now();
+      start_session_sound = false;
+    }
+    if (app.allow_auto_lever_force_set) {
+      for (int i = 0; i < 2; ++i) {
+        om::lever::set_force(om::lever::get_global_lever_system(), app.levers[i], app.normalforce);
+      }
+    }
+  }
+
+  om::led::update(&app.led_sync);
+  always_update_automated_pull(app);
+  bool restart_stimulus = false;
+
+  // Poll both levers, even while one or both animals have rewards pending.
+  for (int i = 0; i < 2; ++i) {
+    const auto lh = app.levers[i];
+    if (auto lever_state = om::lever::get_state(om::lever::get_global_lever_system(), lh)) {
+      om::lever::PullDetectParams params{};
+      params.current_position = get_normalized_lever_position(app, lever_state.value(), i);
+      auto pull_res = om::lever::detect_pull(&app.detect_pull[i], params);
+      const auto detected_time = now();
+      const auto detected_clock = std::chrono::steady_clock::now();
+
+      if (pull_res.pulled_lever && app.sucessful_pull_audio_buffer) {
+        om::audio::play_buffer_on_channel(app.sucessful_pull_audio_buffer.value(), abs(i - 1), 0.5f);
+
+        if (!sr_current_trial(app)) {
+          sr_start_trial(app, i, detected_time);
+        }
+        auto& trial = *sr_current_trial(app);
+        const bool other_animal = trial.record.first_pull_id != i + 1;
+        const double pull_gap = elapsed_time(trial.last_first_pull_time, detected_time);
+
+        sr_log_event(app, trial, i + 1, detected_time);
+        sr_log_lever_readout(app, lever_state.value(), i, true, detected_time);
+        app.leverpulled[i] = true;
+        if (app.allow_auto_lever_force_set) {
+          om::lever::set_force(om::lever::get_global_lever_system(), lh, app.releaseforce);
+        }
+
+        // Exactly one independent reward request for every detected pull,
+        // including repeated pulls by the same animal.
+        sr_schedule_reward(app, trial, i, detected_clock);
+
+        if (other_animal) {
+          sr_close_trial(app, detected_time);
+          if (pull_gap < app.pulledtime_thres) {
+            // Same logical end rule as the original SR code.
+            restart_stimulus = true;
+          } else {
+            // Preserve the original rollover convention: the late partner
+            // pull and its reward belong to the preceding trial, and that
+            // animal also initializes the next trial. Do not double-log it.
+            sr_start_trial(app, i, detected_time);
+          }
+        } else {
+          // Reset the rolling window at the actual pull, not 1 s later.
+          trial.last_first_pull_time = detected_time;
+          app.first_pull_time = detected_time;
+        }
+      } else if (pull_res.released_lever && app.allow_auto_lever_force_set) {
+        om::lever::set_force(om::lever::get_global_lever_system(), lh, app.normalforce);
+        sr_log_lever_readout(app, lever_state.value(), i, false, detected_time);
+      }
+    }
+  }
+
+  sr_update_pending_rewards(app, std::chrono::steady_clock::now());
+
+  // Same SR cue, duration and optional automated-juice setting as case 0.
+  auto& stimulus = app.sr_stimulus;
+  stimulus.total_time = app.new_total_time;
+  stimulus.stim0_offset = app.stim0_offset;
+  stimulus.stim0_size = app.stim0_size;
+  stimulus.stim1_offset = app.stim1_offset;
+  stimulus.stim1_size = app.stim1_size;
+  stimulus.stim0_image = std::nullopt;
+  stimulus.stim1_image = std::nullopt;
+  stimulus.stim0_color = app.stim0_color;
+  stimulus.stim1_color = app.stim1_color;
+  if (app.sr_stimulus_entry && app.allow_automated_juice_delivery) {
+    om::pump::run_dispense_program(om::pump::ith_pump(1));
+  }
+  auto nt_res = tick_new_trial(&stimulus, &app.sr_stimulus_entry);
+  if (nt_res.finished && !restart_stimulus) {
+    sr_close_trial(app, now());
+    restart_stimulus = true;
+  }
+  if (restart_stimulus) {
+    app.sr_stimulus_entry = true;
+  }
+}
+
 void always_update(App& app) {
+  // Pausing the visual task does not revoke rewards already earned in SR.
+  // If the operator changes condition, cancel outstanding SR reward requests
+  // before they could be sent in the new condition.
+  if (app.sr_mode_active) {
+    if (app.tasktype != 1) {
+      finish_sr_mode(app);
+    } else if (!app.start_render) {
+      sr_update_pending_rewards(app, std::chrono::steady_clock::now());
+    }
+  }
   om::ni::update_ni();
   app.num_ni_sample_buffers = om::ni::read_sample_buffers(&app.ni_sample_buffers);
 
@@ -763,6 +1075,21 @@ void task_update(App& app) {
   static DelayState delay{};
   static InnerDelayState innerdelay{};
   static bool start_session_sound{true};
+
+  // SR ONLY: bypass the old blocking branch. The code below is unchanged
+  // for MC (3), altruistic (2), no reward (0), and training (4).
+  if (app.tasktype == 1) {
+    task_update_sr(app, start_session_sound);
+    return;
+  }
+  if (app.sr_mode_active) {
+    finish_sr_mode(app);
+  }
+  if (app.sr_reset_legacy_state) {
+    state = 0;
+    entry = true;
+    app.sr_reset_legacy_state = false;
+  }
 
   om::led::update(&app.led_sync);
 
@@ -883,8 +1210,8 @@ void task_update(App& app) {
         }
 
         // deliver juice accordingly
-        // self condition
-        if (app.tasktype == 1 || app.tasktype == 4) {
+        // training condition (SR is handled separately above)
+        if (app.tasktype == 4) {
           auto pump_handle = om::pump::ith_pump(abs(i)); // pump id: 0 - pump 1; 1 - pump 2  -WS
           std::this_thread::sleep_for(std::chrono::milliseconds(app.juice_delay_time));
           om::pump::run_dispense_program(pump_handle);
@@ -1213,6 +1540,66 @@ void task_update(App& app) {
 }
 
 void ensure_some_trial_records_are_stored(App& app) {
+  // MC-only shutdown bookkeeping. An earlier completed trial does not mean
+  // the last initiated trial was saved. Do not change the running task.
+  if (app.tasktype == 3) {
+    const int last_trial = app.trialnumber;
+    if (last_trial <= 0) {
+      return; // No trial was initiated; do not create a phantom trial.
+    }
+
+    const auto recorded = std::find_if(
+      app.trial_records.begin(), app.trial_records.end(),
+      [last_trial](const TrialRecord& record) {
+        return record.trial_number == last_trial;
+      });
+    if (recorded != app.trial_records.end()) {
+      return; // Already finalized by the original MC state machine.
+    }
+
+    // Derive the final trial's actual reward-command status from its own
+    // behavior events, rather than relying on mutable per-trial flags.
+    bool started = false;
+    bool ended = false;
+    bool pump0_commanded = false;
+    bool pump1_commanded = false;
+    for (const auto& event : app.behavior_data) {
+      if (event.trial_number != last_trial) {
+        continue;
+      }
+      started = started || event.behavior_events == 0;
+      ended = ended || event.behavior_events == 9;
+      pump0_commanded = pump0_commanded || event.behavior_events == 3;
+      pump1_commanded = pump1_commanded || event.behavior_events == 4;
+    }
+    if (!started) {
+      return; // No recorded start for this trial.
+    }
+
+    // If cooperation did not finish before shutdown, record the end of
+    // observation, not a successful cooperation or a new pump command.
+    // Preserve an existing end event (e.g. shutdown between cases 1 and 2).
+    if (!ended) {
+      BehaviorData end_event{};
+      end_event.trial_number = last_trial;
+      end_event.time_points = om::elapsed_time(app.trialstart_time, om::now());
+      end_event.behavior_events = 9;
+      app.behavior_data.push_back(end_event);
+    }
+
+    TrialRecord trial_record{};
+    trial_record.trial_number = last_trial;
+    trial_record.first_pull_id = app.first_pull_id;
+    trial_record.rewarded = int(pump0_commanded) + int(pump1_commanded);
+    trial_record.task_type = 3;
+    trial_record.automated_lever_enabled_index = get_automated_lever_enabled_index(app);
+    trial_record.trial_start_time_stamp = app.trial_start_time_forsave;
+    trial_record.pulltime_thres = app.pulledtime_thres;
+    app.trial_records.push_back(trial_record);
+    return;
+  }
+
+  // Preserve the existing behavior for SR and every non-MC condition.
   if (app.trial_records.empty()) {
     TrialRecord trial_record{};
     trial_record.trial_number = app.trialnumber;

@@ -394,6 +394,15 @@ bool start_inputs_and_exports(const ni::InitParams& params) {
       log_ni_error();
       return false;
     }
+
+    // Use a level-based signal (stays high for a full half-period) instead of a
+    // brief pulse, to be more tolerant of cable capacitance / rounded edges.
+    status = DAQmxSetExportedSampClkOutputBehavior(task_handle, DAQmx_Val_Lvl);
+    if (status != 0) {
+      log_ni_error();
+      return false;
+    }
+
   }
 
   status = DAQmxCfgSampClkTiming(task_handle, "", params.sample_rate, DAQmx_Val_Rising, DAQmx_Val_ContSamps, params.num_samples_per_channel);
@@ -401,6 +410,7 @@ bool start_inputs_and_exports(const ni::InitParams& params) {
     log_ni_error();
     return false;
   }
+
 
   status = DAQmxRegisterEveryNSamplesEvent(
     task_handle, DAQmx_Val_Acquired_Into_Buffer, num_samples, 0, ni_input_sample_callback, nullptr);
